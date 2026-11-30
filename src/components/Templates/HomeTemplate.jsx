@@ -6,7 +6,12 @@ import { Footer } from '../organisms/Footer';
 import { Button } from '../atoms/Button';
 import AnuncioImg from '../../assets/images/oferta.jpg';
 
-export const HomeTemplate = ({ productos, categorias }) => {
+export const HomeTemplate = ({ productos, categorias, todosLosProductos }) => {
+  const productosAMostrar =
+    todosLosProductos && todosLosProductos.length > 0
+      ? todosLosProductos
+      : productos;
+
   return (
     <div className="principal">
       <Header />
@@ -59,7 +64,6 @@ export const HomeTemplate = ({ productos, categorias }) => {
       <div className="calugas-cont">
         <CategoryGrid categorias={categorias} />
       </div>
-      
 
       <section className="promo-section">
         <div className="promo-card">
@@ -76,9 +80,9 @@ export const HomeTemplate = ({ productos, categorias }) => {
       </section>
 
       <div className="calugas-cont">
-        <ProductGrid productos={productos} />
+        <ProductGrid productos={productosAMostrar} />
       </div>
-      
+
       <Footer />
     </div>
   );
