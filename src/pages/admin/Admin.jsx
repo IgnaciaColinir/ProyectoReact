@@ -1,5 +1,6 @@
-import React, { useState } from "react";
-import { Link, useNavigate } from "react-router";
+import React, { useCallback, useEffect, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import axios from "axios";
 import { validarProducto } from "../../services/validarProducto";
 import { validarUsuario } from "../../services/validarUsuario";
 import "./Admin.scss";
@@ -8,6 +9,10 @@ import {
   productosIniciales,
   usuariosIniciales,
 } from "../../services/adminStorage";
+
+const API_BASE = "http://localhost:8080/api";
+const IMGBB_API_KEY =
+  import.meta.env?.VITE_IMGBB_API_KEY || "443194d9957621c84e3d1cabb29cf4b3";
 
 const productoVacio = {
   id: "",
@@ -18,6 +23,8 @@ const productoVacio = {
   stock: "",
   criticalStock: "",
   category: "",
+  idCategoria: "",
+  idMarca: "",
   image: "",
 };
 
@@ -34,6 +41,127 @@ const usuarioVacio = {
   address: "",
 };
 
+const obtenerId = (item, campoAlternativo) =>
+  item?.id ?? item?.[campoAlternativo] ?? "";
+
+const generarSiguienteCodigoProducto = (listaProductos = [], prefijo = "VLQ") => {
+  const regex = new RegExp(`^${prefijo}[-_]?(\\d+)$`, "i");
+
+  let maxNumero = 0;
+  for (const prod of listaProductos) {
+    const codigoActual = String(prod?.code ?? prod?.codigoSku ?? "").trim();
+    const match = codigoActual.match(regex);
+    if (match) {
+      const num = parseInt(match[1], 10);
+      if (!Number.isNaN(num) && num > maxNumero) {
+        maxNumero = num;
+      }
+    }
+  }
+
+  const siguienteNumero = String(maxNumero + 1).padStart(3, "0");
+  return `${prefijo}-${siguienteNumero}`;
+};
+
+const mapearProductosConImagenes = (
+  productosApi = [],
+  imagenesApi = [],
+  categoriasApi = [],
+) => {
+  const imagenesPorProducto = new Map();
+
+  for (const img of imagenesApi) {
+    const prodId =
+      img?.idProducto ?? img?.producto?.idProducto ?? img?.producto?.id;
+    if (prodId == null) continue;
+    const lista = imagenesPorProducto.get(String(prodId)) ?? [];
+    lista.push(img);
+    imagenesPorProducto.set(String(prodId), lista);
+  }
+
+  const categoriasPorId = new Map(
+    categoriasApi.map((cat) => [
+      String(obtenerId(cat, "idCategoria")),
+      cat.nombre,
+    ]),
+  );
+
+  return productosApi.map((prod) => {
+    const id = obtenerId(prod, "idProducto");
+    const imgsOrdenadas = [
+      ...(imagenesPorProducto.get(String(id)) ?? []),
+    ].sort((a, b) => (a.orden ?? 0) - (b.orden ?? 0));
+
+    const principal =
+      imgsOrdenadas.find((item) => Boolean(item.esPrincipal)) ??
+      imgsOrdenadas[0];
+
+    const idCat =
+      prod.idCategoria ?? prod.categoria?.idCategoria ?? prod.categoria?.id ?? "";
+    const idMar =
+      prod.idMarca ?? prod.marca?.idMarca ?? prod.marca?.id ?? "";
+
+    return {
+      id,
+      code: prod.codigoSku ?? prod.code ?? "",
+      name: prod.nombre ?? prod.name ?? "",
+      description: prod.descripcion ?? prod.description ?? "",
+      price: prod.precio ?? prod.price ?? 0,
+      stock: prod.stock ?? 0,
+      criticalStock: prod.stockCritico ?? prod.criticalStock ?? 0,
+      idCategoria: idCat ? String(idCat) : "",
+      idMarca: idMar ? String(idMar) : "",
+      category:
+        prod.nombreCategoria ??
+        prod.categoria?.nombre ??
+        categoriasPorId.get(String(idCat)) ??
+        prod.category ??
+        "",
+      image: principal?.urlImagen ?? prod.image ?? "",
+      imagenes: imgsOrdenadas.map((item) => item.urlImagen),
+      visible: prod.visible !== undefined ? Boolean(prod.visible) : true,
+    };
+  });
+};
+
+const subirImagenOUrlAImgBB = async (origen) => {
+  if (!origen) return "";
+
+  if (typeof origen === "string") {
+    const limpia = origen.trim();
+    if (!limpia) return "";
+    if (limpia.startsWith("https://i.ibb.co/")) {
+      return limpia;
+    }
+
+    const formData = new FormData();
+    formData.append("image", limpia);
+
+    const respuesta = await axios.post(
+      `https://api.imgbb.com/1/upload?key=${IMGBB_API_KEY}`,
+      formData,
+    );
+
+    if (respuesta.data?.success && respuesta.data?.data?.url) {
+      return respuesta.data.data.url;
+    }
+    throw new Error("ImgBB no devolvió una URL válida para el enlace.");
+  }
+
+  const formData = new FormData();
+  formData.append("image", origen);
+
+  const respuesta = await axios.post(
+    `https://api.imgbb.com/1/upload?key=${IMGBB_API_KEY}`,
+    formData,
+  );
+
+  if (respuesta.data?.success && respuesta.data?.data?.url) {
+    return respuesta.data.data.url;
+  }
+  throw new Error("ImgBB no devolvió una URL válida para el archivo.");
+};
+
 const Admin = () => {
   const navigate = useNavigate();
 
@@ -44,11 +172,15 @@ const Admin = () => {
   const [usuarios, setUsuarios] = useState(() =>
     adminStorage.get("velvetique_usuarios", usuariosIniciales),
   );
+  const [categoriasApi, setCategoriasApi] = useState([]);
+  const [marcasApi, setMarcasApi] = useState([]);
 
   const [formProducto, setFormProducto] = useState(null);
   const [errorProducto, setErrorProducto] = useState("");
   const [formUsuario, setFormUsuario] = useState(null);
   const [errorUsuario, setErrorUsuario] = useState("");
+  const [subiendoImg, setSubiendoImg] = useState(false);
+  const [guardandoProducto, setGuardandoProducto] = useState(false);
 
   let sesion = null;
   try {
@@ -57,31 +189,145 @@ const Admin = () => {
     sesion = null;
   }
 
+  const persistirProductos = useCallback((nuevos) => {
+    setProductos(nuevos);
+    adminStorage.set("velvetique_productos", nuevos);
+  }, []);
+
+  const cargarDatosBackend = useCallback(async () => {
+    try {
+      const [resCat, resMarca, resProd, resImg] = await Promise.all([
+        axios.get(`${API_BASE}/categorias`),
+        axios.get(`${API_BASE}/marcas`),
+        axios.get(`${API_BASE}/productos`),
+        axios.get(`${API_BASE}/imagenes-producto`),
+      ]);
+
+      const cats = Array.isArray(resCat.data) ? resCat.data : [];
+      const marcas = Array.isArray(resMarca.data) ? resMarca.data : [];
+      const prods = Array.isArray(resProd.data) ? resProd.data : [];
+      const imgs = Array.isArray(resImg.data) ? resImg.data : [];
+
+      setCategoriasApi(cats);
+      setMarcasApi(marcas);
+
+      if (prods.length > 0) {
+        persistirProductos(mapearProductosConImagenes(prods, imgs, cats));
+      }
+    } catch (error) {
+      console.error("Error al cargar datos desde el backend:", error);
+    }
+  }, [persistirProductos]);
+
+  useEffect(() => {
+    cargarDatosBackend();
+  }, [cargarDatosBackend]);
+
   const productosCriticos = productos.filter(
     (producto) => producto.stock <= producto.criticalStock,
   ).length;
 
   const titulo = vista.charAt(0).toUpperCase() + vista.slice(1);
 
-  // ---------- Sesión ----------
   const cerrarSesion = () => {
     sessionStorage.removeItem("velvetique_admin");
     navigate("/login");
   };
 
-  // ---------- Productos ----------
-  const persistirProductos = (nuevos) => {
-    setProductos(nuevos);
-    adminStorage.set("velvetique_productos", nuevos);
+  // ---------- Subir Imagen a ImgBB (Archivo o URL) ----------
+  const manejarSubidaImagenAdmin = async (e) => {
+    const archivo = e.target.files?.[0];
+    if (!archivo) return;
+
+    setSubiendoImg(true);
+    setErrorProducto("");
+
+    try {
+      const urlPublica = await subirImagenOUrlAImgBB(archivo);
+      setFormProducto((prev) => ({
+        ...prev,
+        image: urlPublica,
+      }));
+    } catch (error) {
+      console.error("Error al subir archivo a ImgBB:", error);
+      setErrorProducto("No se pudo subir el archivo a ImgBB.");
+    } finally {
+      setSubiendoImg(false);
+      e.target.value = "";
+    }
   };
 
+  const manejarSubidaUrlImgBB = async () => {
+    const urlActual = formProducto?.image?.trim();
+    if (!urlActual) {
+      setErrorProducto("Pega primero el enlace de la imagen.");
+      return;
+    }
+
+    setSubiendoImg(true);
+    setErrorProducto("");
+
+    try {
+      const urlImgBB = await subirImagenOUrlAImgBB(urlActual);
+      setFormProducto((prev) => ({
+        ...prev,
+        image: urlImgBB,
+      }));
+    } catch (error) {
+      console.error("Error al subir enlace a ImgBB:", error);
+      setErrorProducto(
+        "No se pudo subir el enlace a ImgBB. Verifica que sea una URL directa de imagen.",
+      );
+    } finally {
+      setSubiendoImg(false);
+    }
+  };
+
+  // ---------- Productos ----------
   const nuevoProducto = () => {
-    setFormProducto({ ...productoVacio });
+    const primeraCategoria = categoriasApi[0]
+      ? String(obtenerId(categoriasApi[0], "idCategoria"))
+      : "";
+    const primeraMarca = marcasApi[0]
+      ? String(obtenerId(marcasApi[0], "idMarca"))
+      : "";
+    const nombrePrimeraCategoria = categoriasApi[0]?.nombre ?? "";
+    const codigoAutogenerado = generarSiguienteCodigoProducto(productos, "VLQ");
+
+    setFormProducto({
+      ...productoVacio,
+      code: codigoAutogenerado,
+      idCategoria: primeraCategoria,
+      idMarca: primeraMarca,
+      category: nombrePrimeraCategoria,
+    });
     setErrorProducto("");
   };
 
   const editarProducto = (producto) => {
-    setFormProducto({ ...productoVacio, ...producto });
+    const categoriaCoincidente = categoriasApi.find(
+      (c) =>
+        String(obtenerId(c, "idCategoria")) === String(producto.idCategoria) ||
+        c.nombre === producto.category,
+    );
+    const marcaCoincidente = marcasApi.find(
+      (m) => String(obtenerId(m, "idMarca")) === String(producto.idMarca),
+    );
+
+    setFormProducto({
+      ...productoVacio,
+      ...producto,
+      idCategoria: producto.idCategoria
+        ? String(producto.idCategoria)
+        : categoriaCoincidente
+          ? String(obtenerId(categoriaCoincidente, "idCategoria"))
+          : "",
+      idMarca: producto.idMarca
+        ? String(producto.idMarca)
+        : marcaCoincidente
+          ? String(obtenerId(marcaCoincidente, "idMarca"))
+          : "",
+    });
     setErrorProducto("");
   };
 
@@ -91,51 +337,129 @@ const Admin = () => {
   };
 
   const cambiarProducto = (event) => {
-    setFormProducto({
-      ...formProducto,
-      [event.target.name]: event.target.value,
-    });
+    const { name, value } = event.target;
+
+    if (name === "idCategoria") {
+      const catSeleccionada = categoriasApi.find(
+        (c) => String(obtenerId(c, "idCategoria")) === String(value),
+      );
+      setFormProducto((prev) => ({
+        ...prev,
+        idCategoria: value,
+        category: catSeleccionada?.nombre ?? prev.category,
+      }));
+      return;
+    }
+
+    setFormProducto((prev) => ({
+      ...prev,
+      [name]: value,
+    }));
   };
 
-  const guardarProducto = (event) => {
+  const guardarProducto = async (event) => {
     event.preventDefault();
 
-    const mensaje = validarProducto(formProducto);
+    if (subiendoImg || guardandoProducto) return;
+
+    const codigoLimpio =
+      formProducto.code.trim() ||
+      (!formProducto.id ? generarSiguienteCodigoProducto(productos, "VLQ") : "");
+
+    const productoParaValidar = {
+      ...formProducto,
+      code: codigoLimpio,
+    };
+
+    const mensaje = validarProducto(productoParaValidar);
     if (mensaje) {
       setErrorProducto(mensaje);
       return;
     }
 
-    const id = formProducto.id || `p-${Date.now()}`;
-    const existente = productos.find((producto) => producto.id === id);
+    if (!formProducto.idCategoria || !formProducto.idMarca) {
+      setErrorProducto("Debes seleccionar una categoría y una marca.");
+      return;
+    }
 
-    const producto = {
-      id,
-      code: formProducto.code.trim(),
-      name: formProducto.name.trim(),
-      description: formProducto.description.trim(),
-      price: Number(formProducto.price),
+    setGuardandoProducto(true);
+    setErrorProducto("");
+
+    const existente = formProducto.id
+      ? productos.find((producto) => producto.id === formProducto.id)
+      : null;
+
+    const payloadProducto = {
+      codigoSku: codigoLimpio,
+      nombre: formProducto.name.trim(),
+      descripcion: formProducto.description.trim(),
+      precio: Number(formProducto.price),
       stock: Number(formProducto.stock),
-      criticalStock:
+      stockCritico:
         formProducto.criticalStock === ""
           ? 0
           : Number(formProducto.criticalStock),
-      category: formProducto.category,
-      image: formProducto.image.trim(),
-      visible: existente ? existente.visible : true,
+      visible: existente ? Boolean(existente.visible) : true,
+      idCategoria: Number(formProducto.idCategoria),
+      idMarca: Number(formProducto.idMarca),
     };
 
-    const nuevos = existente
-      ? productos.map((item) => (item.id === id ? producto : item))
-      : [...productos, producto];
+    try {
+      let urlImagenFinal = formProducto.image.trim();
+      if (urlImagenFinal && !urlImagenFinal.startsWith("https://i.ibb.co/")) {
+        urlImagenFinal = await subirImagenOUrlAImgBB(urlImagenFinal);
+      }
 
-    persistirProductos(nuevos);
-    cancelarProducto();
+      const esEdicionBackend =
+        Boolean(formProducto.id) && !String(formProducto.id).startsWith("p-");
+
+      const resProducto = esEdicionBackend
+        ? await axios.put(
+            `${API_BASE}/productos/${formProducto.id}`,
+            payloadProducto,
+          )
+        : await axios.post(`${API_BASE}/productos`, payloadProducto);
+
+      const productoRespuesta = resProducto.data;
+      const idBackend =
+        obtenerId(productoRespuesta, "idProducto") || formProducto.id;
+
+      if (idBackend && urlImagenFinal) {
+        await axios.post(`${API_BASE}/imagenes-producto`, {
+          idProducto: Number(idBackend),
+          urlImagen: urlImagenFinal,
+          esPrincipal: true,
+          orden: 1,
+        });
+      }
+
+      await cargarDatosBackend();
+      cancelarProducto();
+    } catch (error) {
+      console.error("Error al guardar producto:", error);
+      const detalle =
+        error.response?.data?.message ||
+        error.response?.data?.error ||
+        error.message ||
+        "No se pudo guardar el producto en el servidor.";
+      setErrorProducto(detalle);
+    } finally {
+      setGuardandoProducto(false);
+    }
   };
 
-  const eliminarProducto = (id) => {
+  const eliminarProducto = async (id) => {
     if (!window.confirm("¿Eliminar este producto?")) return;
-    persistirProductos(productos.filter((producto) => producto.id !== id));
+
+    try {
+      if (id && !String(id).startsWith("p-")) {
+        await axios.delete(`${API_BASE}/productos/${id}`);
+      }
+      persistirProductos(productos.filter((producto) => producto.id !== id));
+    } catch (error) {
+      console.error("Error al eliminar producto en backend:", error);
+      alert("No se pudo eliminar el producto en el servidor.");
+    }
   };
 
   // ---------- Usuarios ----------
@@ -279,10 +603,7 @@ const Admin = () => {
         {vista === "productos" && (
           <section className="admin-view">
             <div className="section-heading">
-              <div>
-                <p className="eyebrow">Catálogo</p>
-                <h2>Mantenedor de productos</h2>
-              </div>
+              <h2>Catálogo</h2>
               <button className="primary" type="button" onClick={nuevoProducto}>
                 + Nuevo producto
               </button>
@@ -306,9 +627,20 @@ const Admin = () => {
                     return (
                       <tr key={producto.id}>
                         <td>
-                          <strong>{producto.name}</strong>
-                          <br />
-                          <small>{producto.code}</small>
+                          <div className="product-cell">
+                            {producto.image && (
+                              <img
+                                className="product-thumb"
+                                src={producto.image}
+                                alt={producto.name}
+                              />
+                            )}
+                            <div>
+                              <strong>{producto.name}</strong>
+                              <br />
+                              <small>{producto.code}</small>
+                            </div>
+                          </div>
                         </td>
                         <td>{producto.category}</td>
                         <td>
@@ -414,28 +746,86 @@ const Admin = () => {
                   <label>
                     Categoría *
                     <select
-                      name="category"
-                      value={formProducto.category}
+                      name="idCategoria"
+                      value={formProducto.idCategoria}
                       onChange={cambiarProducto}
                     >
                       <option value="">Selecciona una categoría</option>
-                      <option>Skin Care</option>
-                      <option>Make Up</option>
-                      <option>Hair Care</option>
-                      <option>Sun Care</option>
+                      {categoriasApi.map((cat) => {
+                        const idCat = obtenerId(cat, "idCategoria");
+                        return (
+                          <option key={idCat} value={idCat}>
+                            {cat.nombre}
+                          </option>
+                        );
+                      })}
                     </select>
                   </label>
                   <label>
-                    Imagen
-                    <input
-                      name="image"
-                      type="url"
-                      placeholder="https://..."
-                      value={formProducto.image}
+                    Marca *
+                    <select
+                      name="idMarca"
+                      value={formProducto.idMarca}
                       onChange={cambiarProducto}
-                    />
+                    >
+                      <option value="">Selecciona una marca</option>
+                      {marcasApi.map((marca) => {
+                        const idMar = obtenerId(marca, "idMarca");
+                        return (
+                          <option key={idMar} value={idMar}>
+                            {marca.nombre}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+
+                  <label className="wide">
+                    Imagen del producto
+                    <div className="image-url-row">
+                      <input
+                        name="image"
+                        type="url"
+                        placeholder="https://... (pega un enlace directo de imagen)"
+                        value={formProducto.image}
+                        onChange={cambiarProducto}
+                      />
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={manejarSubidaUrlImgBB}
+                        disabled={subiendoImg || !formProducto.image.trim()}
+                      >
+                        {subiendoImg ? "Subiendo..." : "Subir enlace a ImgBB"}
+                      </button>
+                    </div>
+
+                    <div className="file-upload-box">
+                      <span className="file-upload-label">
+                        {subiendoImg
+                          ? "Subiendo a ImgBB..."
+                          : "O subir imagen desde el equipo:"}
+                      </span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={manejarSubidaImagenAdmin}
+                        disabled={subiendoImg}
+                      />
+                    </div>
+
+                    {formProducto.image && (
+                      <div className="image-preview-wrap">
+                        <img
+                          className="image-preview"
+                          src={formProducto.image}
+                          alt="Vista previa"
+                        />
+                      </div>
+                    )}
                   </label>
                 </div>
+
                 <p className="form-alert" role="alert">
                   {errorProducto}
                 </p>
@@ -447,8 +837,12 @@ const Admin = () => {
                   >
                     Cancelar
                   </button>
-                  <button type="submit" className="primary">
-                    Guardar producto
+                  <button
+                    type="submit"
+                    className="primary"
+                    disabled={subiendoImg || guardandoProducto}
+                  >
+                    {guardandoProducto ? "Guardando..." : "Guardar producto"}
                   </button>
                 </div>
               </form>
